@@ -1,0 +1,32 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Direnv & local secrets
+.direnv/
+.env
+.env.*
+
+# Copyrighted game data & generated build outputs
+raw/
+extracted/
+decompiled/
+staging*/
+*.p3a
+
+# Cloned third-party tools (nested git repos)
+tools/
+
+# Local databases, checkpoints & plots
+db/*.db
+db/*.db-wal
+db/*.db-shm
+*.jsonl
+*.png

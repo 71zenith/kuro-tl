@@ -1,0 +1,19 @@
+[project]
+name = "kuro-tl"
+version = "0.1.0"
+description = "Trails through Daybreak (Kuro 1) script extraction, analysis, and AI retranslation toolkit"
+requires-python = ">=3.12"
+dependencies = [
+    "astunparse>=1.6.3",
+    "colorama>=0.4.6",
+    "datasette>=0.65",
+    "lz4>=4.3.3",
+    "matplotlib>=3.9.0",
+    "pandas>=2.2.0",
+    "pillow>=11.0.0",
+    "xxhash>=3.5.0",
+    "zstandard>=0.23.0",
+]
+
+[tool.uv]
+package = false
