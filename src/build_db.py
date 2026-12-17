@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -28,6 +28,8 @@ PLOT_PATH = ROOT / "db" / "daybreak_overview.png"
 
 SCRIPT_SUBDIRS = ("scena", "battle", "cutscene")
 DIALOGUE_OPCODES = {"6", "8", "12", "13"}
+# Falcom ED9 sentinel speaker IDs (0xFFFE / 0xFFFF = narration / off-screen / radio)
+SYSTEM_SPEAKER_IDS = {65534, 65535}
 
 # Match function declarations like `fn EV_00_01_00(...) {`
 FN_RE = re.compile(r"^\s*(?:prelude\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
@@ -40,6 +42,8 @@ INLINE_VOICE_RE = re.compile(r"#(\d+)V|<v(\d+)>")
 # Strip angle-bracket control/expression/ruby tags for clean text metrics
 RUBY_RE = re.compile(r"<R>([^<]*)</R[^>]*>")
 TAG_RE = re.compile(r"<[^>]+>")
+# Strip trailing costume/model variant annotations from t_name.tbl entries
+VARIANT_SUFFIX_RE = re.compile(r"\s*[\(（][^)）]*[\)）]\s*$")
 
 
 def split_top_level_args(arg_str: str) -> list[str]:
@@ -97,6 +101,12 @@ def strip_tags(text: str) -> str:
     text = RUBY_RE.sub(r"\1", text)
     text = TAG_RE.sub("", text)
     return text.strip()
+
+
+def clean_char_name(name: str) -> str:
+    """Strip trailing costume/state annotations like '(Pole Dancer)' from t_name rows."""
+    cleaned = VARIANT_SUFFIX_RE.sub("", name.strip()).strip()
+    return cleaned or name.strip()
 
 
 def parse_ing_file(path: Path) -> list[dict]:
@@ -281,22 +291,40 @@ def init_db(conn: sqlite3.Connection) -> None:
     )
 
 
+def _build_name_map(rows: list[dict]) -> dict[int, str]:
+    """
+    Map character_id -> canonical name while:
+      1. Skipping sentinel IDs (65534/65535) that collide with prop rows.
+      2. Keeping the first clean (non-parenthetical) entry per character_id
+         so costume/state variants later in t_name.tbl never overwrite the base name.
+    """
+    raw_map: dict[int, str] = {}
+    for row in rows:
+        cid = row.get("character_id", row.get("id"))
+        if cid is None:
+            continue
+        cid_int = int(cid)
+        if cid_int in SYSTEM_SPEAKER_IDS:
+            continue
+        name = str(row.get("name", row.get("text", ""))).strip()
+        if not name:
+            continue
+        if cid_int not in raw_map:
+            raw_map[cid_int] = name
+        else:
+            # Only replace if existing had a parenthetical variant and new one doesn't
+            existing = raw_map[cid_int]
+            if VARIANT_SUFFIX_RE.search(existing) and not VARIANT_SUFFIX_RE.search(name):
+                raw_map[cid_int] = name
+    return {cid: clean_char_name(name) for cid, name in raw_map.items()}
+
+
 def populate_characters(conn: sqlite3.Connection) -> dict[int, str]:
     jp_rows = load_tbl_rows(JP_TBL_DIR / "t_name.json", "NameTableData")
     en_rows = load_tbl_rows(EN_TBL_DIR / "t_name.json", "NameTableData")
 
-    jp_map: dict[int, str] = {}
-    en_map: dict[int, str] = {}
-    for row in jp_rows:
-        cid = row.get("character_id", row.get("id"))
-        name = row.get("name", row.get("text", ""))
-        if cid is not None:
-            jp_map[int(cid)] = str(name)
-    for row in en_rows:
-        cid = row.get("character_id", row.get("id"))
-        name = row.get("name", row.get("text", ""))
-        if cid is not None:
-            en_map[int(cid)] = str(name)
+    jp_map = _build_name_map(jp_rows)
+    en_map = _build_name_map(en_rows)
 
     all_ids = sorted(set(jp_map) | set(en_map))
     conn.executemany(
@@ -376,7 +404,10 @@ def populate_dialogues(conn: sqlite3.Connection, char_en: dict[int, str]) -> Non
                 er = en_by_key.get(k)
                 ref = jr or er
                 spk = ref["speaker_id"]
-                spk_name = char_en.get(spk, f"ID:{spk}" if spk is not None else "Unknown")
+                if spk in SYSTEM_SPEAKER_IDS:
+                    spk_name = "Narration"
+                else:
+                    spk_name = char_en.get(spk, f"ID:{spk}" if spk is not None else "Unknown")
                 vid = (jr["voice_id"] if jr else None) or (er["voice_id"] if er else None)
                 jp_clean = jr["clean_text"] if jr else ""
                 en_clean = er["clean_text"] if er else ""
@@ -453,7 +484,7 @@ def generate_dashboard(conn: sqlite3.Connection) -> None:
 
     # Panel 1: Top 15 Speakers by JP Characters (excluding generic 65534/65535)
     spk_df = (
-        df[~df["speaker_id"].isin([65534, 65535])]
+        df[~df["speaker_id"].isin(SYSTEM_SPEAKER_IDS)]
         .groupby("speaker_en")["jp_chars"]
         .sum()
         .sort_values(ascending=False)

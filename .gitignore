@@ -30,3 +30,7 @@ db/*.db-wal
 db/*.db-shm
 *.jsonl
 *.png
+
+# Generated translation artifacts (contain game text)
+pilot/
+glossary/
