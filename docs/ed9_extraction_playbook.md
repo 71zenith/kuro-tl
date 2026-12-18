@@ -29,7 +29,7 @@ Run all Python commands in this guide with `uv run python` so they use the proje
 Create the working directories, clone the repositories, and build `Ingert`:
 
 ```bash
-mkdir -p tools raw extracted decompiled/jp_tbl decompiled/en_tbl build db
+mkdir -p tools raw extracted decompiled/jp_tbl decompiled/en_tbl build db overrides glossary
 
 cd tools
 git clone https://github.com/eArmada8/kuro_dlc_tool.git
@@ -48,19 +48,19 @@ cd ../..
 `tbl2json.py` has an $O(N^2)$ loop when formatting trailing bytes that causes large tables like `t_voice.tbl` to hang. Patch it to use `remaining.hex(" ")`:
 
 ```bash
-uv run python - << 'EOF'
+uv run python -c '
 import re
-
 p = "tools/KuroTools/tbl2json.py"
 s = open(p).read()
 new, n = re.subn(
-    r'" "\s*\.join\(\s*remaining\.hex\(\)\[j:j\s*\+\s*2\]\s+for\s+j\s+in\s+range\(0,\s*len\(remaining\.hex\(\)\),\s*2\)\s*\)',
-    'remaining.hex(" ")',
+    r"\" \"\s*\.join\(\s*remaining\.hex\(\)\[j:j\s*\+\s*2\]\s+for\s+j\s+in\s+range\(0,\s*len\(remaining\.hex\(\)\),\s*2\)\s*\)",
+    "remaining.hex(\" \")",
     s,
 )
 assert n == 1, f"Expected 1 match, got {n}"
 open(p, "w").write(new)
-EOF
+print("Patched tbl2json.py successfully.")
+'
 ```
 
 ## 2. Unpack `.p3a` Archives
@@ -133,4 +133,4 @@ For *Daybreak 1*, expect 185 JP and 183 EN `.ing` files under `scena/` and struc
 
 ## Next Step
 
-Continue to [Corpus Indexing \& Mod Building](https://www.google.com/search?q=ed9_corpus_and_roundtrip.md).
+Continue to [Corpus Indexing \& Mod Building](ed9_corpus_and_roundtrip.md).
