@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""
-Ingest decompiled Trails through Daybreak (.ing scripts + .json tables) into a
-local SQLite database and generate a corpus overview visualization.
+"""Ingest decompiled Trails through Daybreak (.ing scripts + .json tables) into SQLite.
 
-Run from the kuro-tl repo root:
+Produces db/daybreak.db (with FTS5 full-text search index) and an optional 4-panel
+corpus overview PNG. Heavy plotting libraries (pandas/matplotlib) are imported lazily
+so `--help` and `--no-plot` run instantaneously.
+
+Usage:
     uv run python src/build_db.py
+    uv run python src/build_db.py --no-plot
+    uv run python src/build_db.py --db db/daybreak.db --out db/daybreak_overview.png
 """
 
 from __future__ import annotations
@@ -16,34 +20,16 @@ import sqlite3
 from collections import Counter
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-import pandas as pd
-
-ROOT = Path.cwd()
-JP_SCRIPT_DIR = ROOT / "decompiled" / "jp_script.ing"
-EN_SCRIPT_DIR = ROOT / "decompiled" / "en_script.ing"
-JP_TBL_DIR = ROOT / "decompiled" / "jp_tbl"
-EN_TBL_DIR = ROOT / "decompiled" / "en_tbl"
-DB_PATH = ROOT / "db" / "daybreak.db"
-PLOT_PATH = ROOT / "db" / "daybreak_overview.png"
-
 SCRIPT_SUBDIRS = ("scena", "battle", "cutscene")
-DIALOGUE_OPCODES = {"6", "8", "12", "13"}
 # Falcom ED9 sentinel speaker IDs (0xFFFE / 0xFFFF = narration / off-screen / radio)
 SYSTEM_SPEAKER_IDS = {65534, 65535}
 
-# Match function declarations like `fn EV_00_01_00(...) {`
 FN_RE = re.compile(r"^\s*(?:prelude\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
-# Match system[5,X](...) calls (handles optional `1234@` bytecode-offset prefixes)
 SYS5_START_RE = re.compile(r"system\[5,(6|8|12|13)\]\(")
-# Match preceding voice playback calls
 VOICE_CALL_RE = re.compile(r"sound_play_voice(?:3D)?\(\s*\d+\s*,\s*(\d+)")
-# Match inline voice tags if present (e.g. #12345V or <#V12345> or v12345)
 INLINE_VOICE_RE = re.compile(r"#(\d+)V|<v(\d+)>")
-# Strip angle-bracket control/expression/ruby tags for clean text metrics
 RUBY_RE = re.compile(r"<R>([^<]*)</R[^>]*>")
 TAG_RE = re.compile(r"<[^>]+>")
-# Strip trailing costume/model variant annotations from t_name.tbl entries
 VARIANT_SUFFIX_RE = re.compile(r"\s*[\(（][^)）]*[\)）]\s*$")
 
 
@@ -116,7 +102,7 @@ def parse_ing_file(path: Path) -> list[dict]:
     records: list[dict] = []
     current_fn = "<top>"
     fn_call_counts: Counter[str] = Counter()
-    recent_voice: tuple[int, int] | None = None  # (line_no, voice_id)
+    recent_voice: tuple[int, int] | None = None
 
     i = 0
     n = len(lines)
@@ -138,8 +124,7 @@ def parse_ing_file(path: Path) -> list[dict]:
 
         opcode = f"5,{m.group(1)}"
         start_line = i + 1
-        # Accumulate until the matching closing `);` (handles multi-line calls)
-        buf = line[m.end():]
+        buf = line[m.end() :]
         j = i
         while ");" not in buf and j + 1 < n:
             j += 1
@@ -162,11 +147,9 @@ def parse_ing_file(path: Path) -> list[dict]:
             tok = args[k]
             s = unquote_ing_str(tok)
             if s is not None:
-                # Check for inline voice markers
                 iv = INLINE_VOICE_RE.search(s)
                 if iv:
                     voice_id = int(iv.group(1) or iv.group(2))
-                # Separate pure expression/control strings vs text
                 if s.startswith("<#") and s.endswith(">"):
                     tags.append(s)
                 else:
@@ -178,18 +161,15 @@ def parse_ing_file(path: Path) -> list[dict]:
                 elif clean_tok == "12":
                     parts.append("\n\n")
                 elif clean_tok == "11" and k + 1 < len(args):
-                    # ED9 inline voice opcode (11, <voice_id>)
                     nxt = re.sub(r"^\d+@", "", args[k + 1])
                     if re.fullmatch(r"\d+", nxt):
                         voice_id = int(nxt)
                         k += 1
                 elif clean_tok == "17" and k + 1 < len(args):
-                    # ED9 inline item-name interpolation (17, <item_id>)
                     nxt = re.sub(r"^\d+@", "", args[k + 1])
                     parts.append(f"{{item:{nxt}}}")
                     k += 1
                 elif clean_tok == "18" and k + 1 < len(args):
-                    # Dynamic variable interpolation (e.g. global_work(202))
                     parts.append(f"{{{args[k + 1]}}}")
                     k += 1
             k += 1
@@ -293,12 +273,6 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 
 def _build_name_map(rows: list[dict]) -> dict[int, str]:
-    """
-    Map character_id -> canonical name while:
-      1. Skipping sentinel IDs (65534/65535) that collide with prop rows.
-      2. Keeping the first clean (non-parenthetical) entry per character_id
-         so costume/state variants later in t_name.tbl never overwrite the base name.
-    """
     raw_map: dict[int, str] = {}
     for row in rows:
         cid = row.get("character_id", row.get("id"))
@@ -313,17 +287,17 @@ def _build_name_map(rows: list[dict]) -> dict[int, str]:
         if cid_int not in raw_map:
             raw_map[cid_int] = name
         else:
-            # Only replace if existing had a parenthetical variant and new one doesn't
             existing = raw_map[cid_int]
             if VARIANT_SUFFIX_RE.search(existing) and not VARIANT_SUFFIX_RE.search(name):
                 raw_map[cid_int] = name
     return {cid: clean_char_name(name) for cid, name in raw_map.items()}
 
 
-def populate_characters(conn: sqlite3.Connection) -> dict[int, str]:
-    jp_rows = load_tbl_rows(JP_TBL_DIR / "t_name.json", "NameTableData")
-    en_rows = load_tbl_rows(EN_TBL_DIR / "t_name.json", "NameTableData")
-
+def populate_characters(
+    conn: sqlite3.Connection, jp_tbl_dir: Path, en_tbl_dir: Path
+) -> dict[int, str]:
+    jp_rows = load_tbl_rows(jp_tbl_dir / "t_name.json", "NameTableData")
+    en_rows = load_tbl_rows(en_tbl_dir / "t_name.json", "NameTableData")
     jp_map = _build_name_map(jp_rows)
     en_map = _build_name_map(en_rows)
 
@@ -335,9 +309,11 @@ def populate_characters(conn: sqlite3.Connection) -> dict[int, str]:
     return en_map
 
 
-def populate_active_voices(conn: sqlite3.Connection) -> int:
-    jp_rows = load_tbl_rows(JP_TBL_DIR / "t_active_voice.json", "ActiveVoiceTableData")
-    en_rows = load_tbl_rows(EN_TBL_DIR / "t_active_voice.json", "ActiveVoiceTableData")
+def populate_active_voices(
+    conn: sqlite3.Connection, jp_tbl_dir: Path, en_tbl_dir: Path
+) -> int:
+    jp_rows = load_tbl_rows(jp_tbl_dir / "t_active_voice.json", "ActiveVoiceTableData")
+    en_rows = load_tbl_rows(en_tbl_dir / "t_active_voice.json", "ActiveVoiceTableData")
 
     def key(r: dict) -> tuple[int, int, int]:
         return (int(r.get("id", 0)), int(r.get("int1", 0)), int(r.get("long2", 0)))
@@ -376,11 +352,16 @@ def populate_active_voices(conn: sqlite3.Connection) -> int:
     return len(batch)
 
 
-def populate_dialogues(conn: sqlite3.Connection, char_en: dict[int, str]) -> None:
+def populate_dialogues(
+    conn: sqlite3.Connection,
+    char_en: dict[int, str],
+    jp_script_dir: Path,
+    en_script_dir: Path,
+) -> int:
     rows_to_insert = []
     for subdir in SCRIPT_SUBDIRS:
-        jp_dir = JP_SCRIPT_DIR / subdir
-        en_dir = EN_SCRIPT_DIR / subdir
+        jp_dir = jp_script_dir / subdir
+        en_dir = en_script_dir / subdir
         if not jp_dir.exists() or not en_dir.exists():
             continue
 
@@ -456,34 +437,41 @@ def populate_dialogues(conn: sqlite3.Connection, char_en: dict[int, str]) -> Non
         INSERT INTO dialogue_fts(dialogue_fts) VALUES('rebuild');
         """
     )
+    return len(rows_to_insert)
 
 
-def generate_dashboard(conn: sqlite3.Connection) -> None:
+def print_summary(conn: sqlite3.Connection, db_path: Path) -> None:
+    d_cnt, d_jp, d_voiced, d_aligned = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(jp_chars),0), COALESCE(SUM(is_voiced),0), COALESCE(SUM(aligned),0) FROM dialogues"
+    ).fetchone()
+    av_cnt, av_jp = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(jp_chars),0) FROM active_voices"
+    ).fetchone()
+    aligned_pct = 100.0 * d_aligned / max(1, d_cnt)
+    print("\n=== Trails through Daybreak Corpus Summary ===")
+    print(f"Script dialogue rows : {d_cnt:,}  (aligned JP+EN: {aligned_pct:.1f}%)")
+    print(f"Active voice rows    : {av_cnt:,}")
+    print(f"Total dialogue rows  : {d_cnt + av_cnt:,}")
+    print(f"Total JP characters  : {d_jp + av_jp:,}")
+    print(f"Voiced script rows   : {d_voiced:,} (+ {av_cnt:,} active voice)")
+    print(f"Saved SQLite DB      : {db_path}")
+
+
+def generate_dashboard(conn: sqlite3.Connection, plot_path: Path) -> None:
+    """Lazy-import pandas & matplotlib so --help and --no-plot stay instant."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
     df = pd.read_sql_query("SELECT * FROM dialogues", conn)
     av_df = pd.read_sql_query("SELECT * FROM active_voices", conn)
 
-    total_lines = len(df) + len(av_df)
-    total_jp_chars = int(df["jp_chars"].sum() + av_df["jp_chars"].sum())
-    voiced_scena = int(df["is_voiced"].sum())
-    aligned_pct = 100.0 * df["aligned"].mean() if len(df) else 0.0
-
-    print("\n=== Trails through Daybreak Corpus Summary ===")
-    print(f"Script dialogue rows : {len(df):,}  (aligned JP+EN: {aligned_pct:.1f}%)")
-    print(f"Active voice rows    : {len(av_df):,}")
-    print(f"Total dialogue rows  : {total_lines:,}")
-    print(f"Total JP characters  : {total_jp_chars:,}")
-    print(f"Voiced script rows   : {voiced_scena:,} (+ {len(av_df):,} active voice)")
-    print("\nBreakdown by category & opcode:")
-    print(
-        df.groupby(["category", "opcode"])
-        .agg(rows=("id", "count"), jp_chars=("jp_chars", "sum"), voiced=("is_voiced", "sum"))
-        .to_string()
-    )
+    voiced_scena = int(df["is_voiced"].sum()) if len(df) else 0
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 10))
     fig.suptitle("Trails through Daybreak (Kuro 1) — Dialogue Corpus Overview", fontsize=15, fontweight="bold")
 
-    # Panel 1: Top 15 Speakers by JP Characters (excluding generic 65534/65535)
     spk_df = (
         df[~df["speaker_id"].isin(SYSTEM_SPEAKER_IDS)]
         .groupby("speaker_en")["jp_chars"]
@@ -496,7 +484,6 @@ def generate_dashboard(conn: sqlite3.Connection) -> None:
     axes[0, 0].set_title("Top 15 Named Speakers (JP Characters)")
     axes[0, 0].set_xlabel("JP Characters")
 
-    # Panel 2: Top 15 Largest Scena Files by JP Characters
     file_df = (
         df[df["category"] == "scena"]
         .groupby("file_name")["jp_chars"]
@@ -509,12 +496,7 @@ def generate_dashboard(conn: sqlite3.Connection) -> None:
     axes[0, 1].set_title("Top 15 Largest Scena Files (JP Characters)")
     axes[0, 1].set_xlabel("JP Characters")
 
-    # Panel 3: Voiced vs Unvoiced Lines (including Active Voice)
-    counts = [
-        voiced_scena,
-        len(av_df),
-        len(df) - voiced_scena,
-    ]
+    counts = [voiced_scena, len(av_df), len(df) - voiced_scena]
     labels = ["Voiced Scena", "Active Voice (.tbl)", "Unvoiced Scena"]
     axes[1, 0].bar(labels, counts, color=["#6366f1", "#f59e0b", "#94a3b8"])
     axes[1, 0].set_title("Voiced vs. Unvoiced Dialogue Lines")
@@ -522,53 +504,49 @@ def generate_dashboard(conn: sqlite3.Connection) -> None:
     for idx, val in enumerate(counts):
         axes[1, 0].text(idx, val, f"{val:,}", ha="center", va="bottom", fontsize=9)
 
-    # Panel 4: NISA EN-to-JP Character Length Ratio (aligned dialogue lines >= 10 JP chars)
     ratio_df = df[(df["aligned"] == 1) & (df["jp_chars"] >= 10) & (df["en_chars"] > 0)].copy()
-    ratio_df["ratio"] = ratio_df["en_chars"] / ratio_df["jp_chars"]
-    clipped = ratio_df["ratio"].clip(upper=6.0)
-    axes[1, 1].hist(clipped, bins=40, color="#ec4899", alpha=0.85, edgecolor="white")
-    median_r = ratio_df["ratio"].median() if len(ratio_df) else 0
-    axes[1, 1].axvline(median_r, color="#111827", linestyle="--", linewidth=1.5, label=f"Median: {median_r:.2f}x")
+    if len(ratio_df):
+        ratio_df["ratio"] = ratio_df["en_chars"] / ratio_df["jp_chars"]
+        clipped = ratio_df["ratio"].clip(upper=6.0)
+        axes[1, 1].hist(clipped, bins=40, color="#ec4899", alpha=0.85, edgecolor="white")
+        median_r = ratio_df["ratio"].median()
+        axes[1, 1].axvline(median_r, color="#111827", linestyle="--", linewidth=1.5, label=f"Median: {median_r:.2f}x")
+        axes[1, 1].legend()
     axes[1, 1].set_title("NISA EN / JP Character Expansion Ratio")
     axes[1, 1].set_xlabel("EN Chars / JP Chars (clipped at 6.0)")
     axes[1, 1].set_ylabel("Lines")
-    axes[1, 1].legend()
 
     plt.tight_layout(rect=[0, 0, 1, 0.96])
-    PLOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(PLOT_PATH, dpi=150)
-    print(f"\nSaved SQLite DB : {DB_PATH}")
-    print(f"Saved dashboard : {PLOT_PATH}")
-    print("Inspect interactively with:")
-    print(f"  uv run datasette {DB_PATH}")
-    print(f"  visidata {DB_PATH}")
+    plot_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved dashboard      : {plot_path}")
 
 
 def main() -> None:
-    global DB_PATH, PLOT_PATH
     ap = argparse.ArgumentParser(
         description="Ingest decompiled .ing scripts and .tbl JSONs into db/daybreak.db."
     )
-    ap.add_argument("--db", default=DB_PATH, type=Path, help="Output corpus SQLite DB (default: db/daybreak.db)")
-    ap.add_argument("--plot", default=PLOT_PATH, type=Path, help="Output overview chart PNG (default: db/daybreak_overview.png)")
+    ap.add_argument("--db", default=Path("db/daybreak.db"), type=Path, help="Output corpus SQLite DB (default: db/daybreak.db)")
+    ap.add_argument("--jp-dir", default=Path("decompiled/jp_script.ing"), type=Path, help="Decompiled JP .ing directory")
+    ap.add_argument("--en-dir", default=Path("decompiled/en_script.ing"), type=Path, help="Decompiled EN .ing directory")
+    ap.add_argument("--jp-tbl", default=Path("decompiled/jp_tbl"), type=Path, help="Decompiled JP .tbl JSON directory")
+    ap.add_argument("--en-tbl", default=Path("decompiled/en_tbl"), type=Path, help="Decompiled EN .tbl JSON directory")
+    ap.add_argument("--out", "--plot", dest="plot", default=Path("db/daybreak_overview.png"), type=Path, help="Output overview chart PNG (default: db/daybreak_overview.png)")
     ap.add_argument("--no-plot", action="store_true", help="Skip generating the matplotlib overview PNG")
     args = ap.parse_args()
 
-    DB_PATH = args.db
-    PLOT_PATH = args.plot
-
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    args.db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(args.db)
     try:
         init_db(conn)
-        char_en = populate_characters(conn)
-        populate_active_voices(conn)
-        populate_dialogues(conn, char_en)
+        char_en = populate_characters(conn, args.jp_tbl, args.en_tbl)
+        populate_active_voices(conn, args.jp_tbl, args.en_tbl)
+        populate_dialogues(conn, char_en, args.jp_dir, args.en_dir)
         conn.commit()
+        print_summary(conn, args.db)
         if not args.no_plot:
-            generate_dashboard(conn)
-        else:
-            print(f"Saved SQLite DB : {DB_PATH}")
+            generate_dashboard(conn, args.plot)
     finally:
         conn.close()
 
