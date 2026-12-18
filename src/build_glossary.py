@@ -10,6 +10,7 @@ Run from the kuro-tl repo root:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sqlite3
@@ -209,10 +210,17 @@ def summarize_prologue_scenes(db_path: Path) -> None:
 
 
 def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(
+        description="Build glossary/base_glossary.json from decompiled .tbl JSONs and db/daybreak.db."
+    )
+    ap.add_argument("--db", default=DB_PATH, type=Path, help="Path to daybreak.db (default: db/daybreak.db)")
+    ap.add_argument("--out", default=GLOSSARY_PATH, type=Path, help="Output glossary JSON (default: glossary/base_glossary.json)")
+    args = ap.parse_args()
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
 
     raw_entries: list[dict] = []
-    raw_entries.extend(harvest_characters(DB_PATH))
+    raw_entries.extend(harvest_characters(args.db))
     raw_entries.extend(
         harvest_by_id("t_place.json", "id", [("utf8text", "place")])
     )
@@ -240,7 +248,7 @@ def main() -> None:
         "counts_by_category": dict(counts),
         "entries": glossary,
     }
-    GLOSSARY_PATH.write_text(
+    args.out.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
@@ -248,9 +256,7 @@ def main() -> None:
     print(f"Total unique JP->EN terms : {len(glossary):,}")
     for cat, n in counts.most_common():
         print(f"  {cat:<14}: {n:,}")
-    print(f"Saved glossary            : {GLOSSARY_PATH}")
-
-    summarize_prologue_scenes(DB_PATH)
+    print(f"Saved glossary            : {args.out}")
 
 
 if __name__ == "__main__":

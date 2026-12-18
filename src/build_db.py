@@ -9,6 +9,7 @@ Run from the kuro-tl repo root:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sqlite3
@@ -544,6 +545,18 @@ def generate_dashboard(conn: sqlite3.Connection) -> None:
 
 
 def main() -> None:
+    global DB_PATH, PLOT_PATH
+    ap = argparse.ArgumentParser(
+        description="Ingest decompiled .ing scripts and .tbl JSONs into db/daybreak.db."
+    )
+    ap.add_argument("--db", default=DB_PATH, type=Path, help="Output corpus SQLite DB (default: db/daybreak.db)")
+    ap.add_argument("--plot", default=PLOT_PATH, type=Path, help="Output overview chart PNG (default: db/daybreak_overview.png)")
+    ap.add_argument("--no-plot", action="store_true", help="Skip generating the matplotlib overview PNG")
+    args = ap.parse_args()
+
+    DB_PATH = args.db
+    PLOT_PATH = args.plot
+
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -552,7 +565,10 @@ def main() -> None:
         populate_active_voices(conn)
         populate_dialogues(conn, char_en)
         conn.commit()
-        generate_dashboard(conn)
+        if not args.no_plot:
+            generate_dashboard(conn)
+        else:
+            print(f"Saved SQLite DB : {DB_PATH}")
     finally:
         conn.close()
 

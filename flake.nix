@@ -14,6 +14,7 @@
   in {
     devShells.${system}.default = pkgs.mkShell {
       packages = with pkgs; [
+        rclone
         git
         sqlite
         visidata

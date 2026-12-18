@@ -1,41 +1,573 @@
 #!/usr/bin/env python3
-"""
-Incremental one-command mod builder for Trails through Daybreak.
+"""One-command incremental mod builder & deployer for Trails through Daybreak.
 
-Reads db/translations.db (+ optional db/overrides.json), injects translated
-dialogue into modified .ing files, hashes each .ing so Ingert ONLY recompiles
-files that changed since the last build, optionally patches t_active_voice.tbl,
-packs 99_kuro_retranslation.p3a, and installs to Steam's mods/ folder.
+Optionally pulls translations.db from Drive, applies overrides/*.json, backfills
+verbatim NISA en_raw for pure UI notifications, pushes translations.db back,
+injects translated .ing scripts (with hash-cached Ingert recompilation), bundles
+t_active_voice.tbl, packs 99_kuro_retranslation.p3a, and installs/copies it.
 
-Usage (from repo root):
+Usage (Fish / NixOS):
     uv run python src/build_mod.py --install
-    uv run python src/build_mod.py --wrap-width 0 --install
-    uv run python src/build_mod.py --include-active-voice --install
+    uv run python src/build_mod.py --sync-ui-notifs --include-active-voice --install --push
+    uv run python src/build_mod.py --debug-ids ruby --install
+    uv run python src/build_mod.py --copy-to ~/mods_staging
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
-
-# Import inject_ing from the same src/ directory
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import inject_ing
 
 DEFAULT_STEAM_DIR = (
     Path.home()
     / ".local/share/Steam/steamapps/common/The Legend of Heroes Trails through Daybreak"
 )
+REMOTE = "gdrive:kuro-tl"
+OVERRIDES_DIR = Path("overrides")
+EN_DIR = Path("decompiled/en_script.ing")
+BUILD_DIR = Path("build/kuro_mod")
+P3A_NAME = "99_kuro_retranslation.p3a"
+WRAP_WIDTH = 64
+
+# Match function declarations like `fn EV_00_01_00(...) {`
+FN_RE = re.compile(r"^\s*(?:prelude\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
+# Match system[5,X](...) calls
+SYS5_START_RE = re.compile(r"system\[5,(6|8|12|13)\]\(")
+# Strip angle-bracket control/expression/ruby tags for empty-line check
+RUBY_RE = re.compile(r"<R>([^<]*)</R[^>]*>")
+TAG_RE = re.compile(r"<[^>]+>")
+# Leading box/scale/advance tags across the full 73k-line corpus
+LEADING_TAG_RE = re.compile(r"^(?:<(?:KR|KL|K|k|S\d+|s\d+)>)+")
+# All functional inline tags across the full 73k-line corpus
+AUDIT_TAG_RE = re.compile(
+    r"<(?:KR|KL|K|k|S\d+|s\d+|C\d+|/C|B|/B|W\d+|w\d+|E\d+|I\d+|#[^>]+)>|\{item:\d+\}"
+)
+# Inline item / variable interpolation tokens
+INTERP_TOKEN_RE = re.compile(r"(\{item:\d+\}|\{[^{}]+\})")
+# Detect stray Japanese characters
+JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+# Pure UI/system popups skipped by --debug-ids so item/mira banners stay clean
+UI_NOTIF_RE = re.compile(
+    r"(?:クエスト【|メイン４ｓｐｇ【|\{global_work\(|\{item:|"
+    r"ミラの振り込みを確認した|ミラが振り込まれた|ＳＰが.*上がった|"
+    r"が使えるようになりました|を修得しました|を受け取った|手に入れた|"
+    r"同行するようになった|メインストーリーが進むので注意してください)"
+)
+
+
+def split_top_level_args(arg_str: str) -> list[str]:
+    """Split a call's argument list on commas outside quotes and parentheses."""
+    args: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_str = False
+    escape = False
+    for ch in arg_str:
+        if escape:
+            cur.append(ch)
+            escape = False
+            continue
+        if in_str:
+            cur.append(ch)
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch in "([":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def unquote_ing_str(token: str) -> str | None:
+    """Extract string literal from an Ingert arg (stripping optional `123@` prefix)."""
+    m = re.match(r'^(?:\d+@)?("(?:\\.|[^"\\])*")$', token)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return m.group(1)[1:-1]
+
+
+def strip_tags(text: str) -> str:
+    text = RUBY_RE.sub(r"\1", text)
+    text = TAG_RE.sub("", text)
+    return text.strip()
+
+
+def normalize_for_ed9(text: str) -> str:
+    """Normalize punctuation to ED9-safe UTF-8 while preserving tags and diacritics."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("“", '"').replace("”", '"')
+    text = text.replace("‘", "'").replace("’", "'")
+    text = text.replace("……", "...").replace("…", "...")
+    text = text.replace("──", "—")
+    text = text.replace("～", "~").replace("〜", "~")
+    text = re.sub(r"([❤♪])\.", r"\1", text)
+    # Collapse stray double spaces while preserving newlines
+    lines = [re.sub(r" {2,}", " ", ln).rstrip() for ln in text.split("\n")]
+    return "\n".join(lines).strip()
+
+
+def restore_leading_tags(
+    translated: str, en_raw: str | None, jp_raw: str | None
+) -> tuple[str, str | None]:
+    """
+    Deterministically restore leading box/scale tags (<KR>, <KL>, <K>, <k>, <S#>, <s#>)
+    present at the start of the source line if dropped.
+    """
+    src = en_raw or jp_raw or ""
+    m = LEADING_TAG_RE.match(src)
+    if not m:
+        return translated, None
+    lead = m.group(0)
+    if translated.startswith(lead):
+        return translated, None
+    tags = re.findall(r"<[^>]+>", lead)
+    missing = [t for t in tags if t not in translated]
+    if not missing:
+        return translated, None
+    prefix = "".join(missing)
+    return prefix + translated, prefix
+
+
+def visible_len(s: str) -> int:
+    """Length of string excluding ED9 <...> control/color/wait tags."""
+    return len(TAG_RE.sub("", s))
+
+
+def soft_wrap_page(page_text: str, max_width: int) -> str:
+    """
+    Soft-wrap lines exceeding max_width visible characters without splitting
+    ED9 <...> tags or {item:...} placeholders. Preserves existing short lines.
+    """
+    if max_width <= 0:
+        return page_text
+    out_lines: list[str] = []
+    for raw_line in page_text.split("\n"):
+        if visible_len(raw_line) <= max_width:
+            out_lines.append(raw_line)
+            continue
+        words = raw_line.split(" ")
+        cur = ""
+        for w in words:
+            if not cur:
+                cur = w
+            elif visible_len(cur) + 1 + visible_len(w) <= max_width:
+                cur += " " + w
+            else:
+                out_lines.append(cur)
+                cur = w
+        if cur:
+            out_lines.append(cur)
+    return "\n".join(out_lines)
+
+
+def classify_call_args(args: list[str]) -> tuple[list[str], list[str], set[str], str]:
+    """
+    Inspect a system[5,X](...) call's arguments to match build_db.py's clean_text
+    check and separate non-text tokens (speaker_id, expression tags, inline voice
+    IDs, box flags) from the replaceable dialogue body.
+    """
+    if not args:
+        return [], [], set(), ""
+
+    items: list[tuple[str, list[str], str]] = []
+    items.append(("meta", [args[0]], ""))
+    valid_var_exprs: set[str] = set()
+
+    k = 1
+    while k < len(args):
+        tok = args[k]
+        s = unquote_ing_str(tok)
+        if s is not None:
+            if s.startswith("<#") and s.endswith(">"):
+                items.append(("meta", [tok], ""))
+            else:
+                items.append(("text", [tok], s))
+        else:
+            clean_tok = re.sub(r"^\d+@", "", tok)
+            if clean_tok == "10":
+                items.append(("text", [tok], "\n"))
+            elif clean_tok == "12":
+                items.append(("text", [tok], "\n\n"))
+            elif clean_tok == "11" and k + 1 < len(args):
+                nxt = re.sub(r"^\d+@", "", args[k + 1])
+                if re.fullmatch(r"\d+", nxt):
+                    items.append(("meta", [tok, args[k + 1]], ""))
+                    k += 1
+                else:
+                    items.append(("meta", [tok], ""))
+            elif clean_tok == "17" and k + 1 < len(args):
+                nxt = re.sub(r"^\d+@", "", args[k + 1])
+                items.append(("text", [tok, args[k + 1]], f"{{item:{nxt}}}"))
+                k += 1
+            elif clean_tok == "18" and k + 1 < len(args):
+                expr = args[k + 1]
+                valid_var_exprs.add(expr)
+                items.append(("text", [tok, expr], f"{{{expr}}}"))
+                k += 1
+            else:
+                items.append(("meta", [tok], ""))
+        k += 1
+
+    raw_text = "".join(t for kind, _, t in items if kind == "text")
+    clean_text = strip_tags(raw_text)
+
+    text_indices = [idx for idx, (kind, _, _) in enumerate(items) if kind == "text"]
+    if not text_indices:
+        all_meta = [t for _, toks, _ in items for t in toks]
+        return all_meta, [], valid_var_exprs, clean_text
+
+    first_t, last_t = text_indices[0], text_indices[-1]
+    prefix_tokens: list[str] = []
+    suffix_tokens: list[str] = []
+
+    for idx, (kind, toks, _) in enumerate(items):
+        if idx < first_t:
+            prefix_tokens.extend(toks)
+        elif idx > last_t:
+            suffix_tokens.extend(toks)
+        elif kind == "meta":
+            prefix_tokens.extend(toks)
+
+    return prefix_tokens, suffix_tokens, valid_var_exprs, clean_text
+
+
+def encode_text_to_ing_tokens(text: str, valid_var_exprs: set[str]) -> list[str]:
+    """Encode translated dialogue text into ED9 .ing argument tokens."""
+    tokens: list[str] = []
+    pages = text.split("\n\n")
+    for p_idx, page in enumerate(pages):
+        if p_idx > 0:
+            tokens.append("12")
+        lines = page.split("\n")
+        for l_idx, line in enumerate(lines):
+            if l_idx > 0:
+                tokens.append("10")
+            if not line:
+                continue
+            parts = INTERP_TOKEN_RE.split(line)
+            for part in parts:
+                if not part:
+                    continue
+                m_item = re.fullmatch(r"\{item:(\d+)\}", part)
+                if m_item:
+                    tokens.extend(["17", m_item.group(1)])
+                elif part.startswith("{") and part.endswith("}") and part[1:-1] in valid_var_exprs:
+                    tokens.extend(["18", part[1:-1]])
+                else:
+                    tokens.append(json.dumps(part, ensure_ascii=False))
+    return tokens
+
+
+def load_translations(path: Path, overrides_path: Path | None = None) -> dict[int, str]:
+    """Load translations from a SQLite checkpoint DB (.db/.sqlite) or JSON file."""
+    out: dict[int, str] = {}
+    if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+        conn = sqlite3.connect(path)
+        try:
+            for lid, en_text in conn.execute(
+                "SELECT id, en_text FROM translations WHERE en_text IS NOT NULL AND TRIM(en_text) != ''"
+            ):
+                out[int(lid)] = str(en_text)
+        finally:
+            conn.close()
+    else:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+        raw = blob["translations"] if isinstance(blob, dict) and "translations" in blob else blob
+        for k, v in raw.items():
+            if str(v).strip():
+                out[int(k)] = str(v)
+
+    if overrides_path and overrides_path.exists():
+        ov = json.loads(overrides_path.read_text(encoding="utf-8"))
+        raw_ov = ov["overrides"] if isinstance(ov, dict) and "overrides" in ov else ov
+        applied = 0
+        for k, v in raw_ov.items():
+            if str(v).strip():
+                out[int(k)] = str(v)
+                applied += 1
+        if applied:
+            print(f"Applied {applied:,} manual override(s) from {overrides_path}")
+
+    return out
+
+
+def fetch_db_rows(db_path: Path, ids: list[int]) -> dict[tuple[str, str], dict[tuple[str, int], dict]]:
+    """Group DB dialogue metadata by (category, file_name) -> {(fn_name, fn_seq): row_dict}."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    grouped: dict[tuple[str, str], dict[tuple[str, int], dict]] = defaultdict(dict)
+    try:
+        for i in range(0, len(ids), 900):
+            batch = ids[i : i + 900]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""
+                SELECT id, category, file_name, fn_name, fn_seq, opcode,
+                       speaker_en, jp_raw, en_raw
+                FROM dialogues
+                WHERE id IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for r in rows:
+                d = dict(r)
+                grouped[(d["category"], d["file_name"])][(d["fn_name"], d["fn_seq"])] = d
+    finally:
+        conn.close()
+    return grouped
+
+
+def apply_debug_id(
+    text: str,
+    lid: int,
+    row: dict,
+    pos: str = "end",
+    color: str = "C4",
+    scale: str = "S3",
+) -> str:
+    """Attach a compact ED9-native debug line ID while skipping pure UI popups."""
+    sp = (row.get("speaker_en") or "").strip()
+    if sp in {"", "Narration", "System"} and UI_NOTIF_RE.search(row.get("jp_raw") or ""):
+        return text
+    if "{item:" in text or "{global_work(" in text:
+        return text
+
+    # Preserve leading box/scale + optional leading color tag (e.g. <K><C1>, <C8>)
+    lead_m = re.match(r"^(?:<(?:KR|KL|K|k|S\d+|s\d+|C\d+)>)+", text)
+    lead = lead_m.group(0) if lead_m else ""
+    rest = text[len(lead):]
+    active_colors = re.findall(r"<C\d+>", lead)
+    restore_color = active_colors[-1] if active_colors else "<C0>"
+
+    c_open = f"<{color}>" if color else ""
+    c_close = restore_color if color else ""
+    s_open = f"<{scale}>" if (scale and pos == "end") else ""
+    tag = f"{s_open}{c_open}[#{lid}]{c_close}"
+
+    if pos == "ruby":
+        # Match first plain word even after leading quotes, ellipses, parens, or dashes
+        wm = re.match(r'^([\.\-—\(\[\"\'\s]*)([A-Za-z0-9\'’\-]+)(.*)', rest, re.S)
+        if wm and not any(ch in wm.group(2) for ch in "<>{}"):
+            return f"{lead}{wm.group(1)}<R>{wm.group(2)}</R#{lid}>{wm.group(3)}"
+        return f"{text} {tag}"
+
+    if pos == "start":
+        return f"{lead}{tag} {rest}"
+
+    return f"{text} {tag}"
+
+
+def inject_file(
+    src_path: Path,
+    target_rows: dict[tuple[str, int], dict],
+    translations: dict[int, str],
+    wrap_width: int,
+    do_restore_tags: bool,
+    debug_ids: bool = False,
+    debug_id_pos: str = "end",
+    debug_id_color: str = "C4",
+    debug_id_scale: str = "S3",
+) -> tuple[str, dict]:
+    """Rewrite matching system[5,X] calls in a single .ing file."""
+    lines = src_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: list[str] = []
+
+    current_fn = "<top>"
+    fn_call_counts: Counter[str] = Counter()
+
+    stats = {
+        "injected": 0,
+        "restored_tags": [],
+        "warnings": [],
+        "matched_ids": set(),
+    }
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        fn_m = FN_RE.match(line)
+        if fn_m:
+            current_fn = fn_m.group(1)
+
+        m = SYS5_START_RE.search(line)
+        if not m:
+            out_lines.append(line)
+            i += 1
+            continue
+
+        prefix_before_call = line[: m.end()]
+        buf = line[m.end() :]
+        j = i
+        while ");" not in buf and j + 1 < n:
+            j += 1
+            buf += "\n" + lines[j]
+
+        end_idx = buf.rfind(");")
+        if end_idx == -1:
+            out_lines.extend(lines[i : j + 1])
+            i = j + 1
+            continue
+
+        arg_str = buf[:end_idx]
+        trailing_after_call = buf[end_idx:]
+        args = split_top_level_args(arg_str)
+        prefix_toks, suffix_toks, valid_var_exprs, clean_text = classify_call_args(args)
+
+        if not clean_text:
+            out_lines.extend(lines[i : j + 1])
+            i = j + 1
+            continue
+
+        fn_call_counts[current_fn] += 1
+        key = (current_fn, fn_call_counts[current_fn])
+        row = target_rows.get(key)
+
+        if row is None or row["id"] not in translations:
+            out_lines.extend(lines[i : j + 1])
+            i = j + 1
+            continue
+
+        lid = row["id"]
+        tr = normalize_for_ed9(translations[lid])
+
+        if do_restore_tags:
+            tr, restored = restore_leading_tags(tr, row["en_raw"], row["jp_raw"])
+            if restored:
+                stats["restored_tags"].append((lid, restored))
+
+        if wrap_width > 0:
+            tr = "\n\n".join(soft_wrap_page(p, wrap_width) for p in tr.split("\n\n"))
+
+        src_for_audit = row["jp_raw"] or row["en_raw"] or ""
+        exp_tags = sorted(AUDIT_TAG_RE.findall(src_for_audit))
+        got_tags = sorted(AUDIT_TAG_RE.findall(tr))
+        if exp_tags != got_tags:
+            stats["warnings"].append(
+                (lid, f"tag mismatch (expected={exp_tags}, got={got_tags})")
+            )
+        if JP_CHAR_RE.search(tr):
+            stats["warnings"].append((lid, "Japanese characters detected in output"))
+        for p_idx, page in enumerate(tr.split("\n\n")):
+            line_cnt = len(page.split("\n"))
+            if line_cnt > 3:
+                stats["warnings"].append(
+                    (lid, f"page {p_idx + 1} has {line_cnt} lines (>3 may crowd box)")
+                )
+
+        if debug_ids:
+            tr = apply_debug_id(
+                tr,
+                lid=lid,
+                row=row,
+                pos=debug_id_pos,
+                color=debug_id_color,
+                scale=debug_id_scale,
+            )
+
+        body_toks = encode_text_to_ing_tokens(tr, valid_var_exprs)
+        new_args = prefix_toks + body_toks + suffix_toks
+        rebuilt = f"{prefix_before_call}{', '.join(new_args)}{trailing_after_call}"
+
+        out_lines.append(rebuilt)
+        stats["injected"] += 1
+        stats["matched_ids"].add(lid)
+        i = j + 1
+
+    return "\n".join(out_lines) + "\n", stats
 
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def run_step(cmd: list[str], label: str) -> None:
+    print(f"\n==> {label}")
+    print("    " + " ".join(cmd))
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        raise SystemExit(f"[ERROR] Step failed ({res.returncode}): {label}")
+
+
+def sync_ui_notifications(daybreak_db: Path, tl_db: Path, dry_run: bool = False) -> int:
+    """Replace already-translated pure UI/system popups in translations.db with NISA en_raw."""
+    if not daybreak_db.exists():
+        raise SystemExit(f"Missing corpus DB: {daybreak_db}")
+    if not tl_db.exists():
+        raise SystemExit(f"Missing translations DB: {tl_db}")
+
+    dconn = sqlite3.connect(daybreak_db)
+    tconn = sqlite3.connect(tl_db)
+    try:
+        existing = {row[0]: row[1] for row in tconn.execute("SELECT id, en_text FROM translations")}
+        updates: list[tuple[str, str, int]] = []
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        for row_id, sp, jp_raw, en_raw in dconn.execute(
+            "SELECT id, speaker_en, jp_raw, en_raw FROM dialogues"
+        ):
+            if row_id not in existing:
+                continue
+            if (sp or "").strip() not in {"", "Narration", "System"}:
+                continue
+            en_raw = (en_raw or "").strip()
+            if not en_raw or not UI_NOTIF_RE.search(jp_raw or ""):
+                continue
+            if (existing[row_id] or "").strip() != en_raw:
+                updates.append((en_raw, now, row_id))
+
+        print(f"\n==> Sync UI notifications from NISA en_raw ({len(updates)} lines to update)")
+        if dry_run:
+            for en_raw, _, row_id in updates[:10]:
+                print(f"    [dry-run] #{row_id} -> {en_raw!r}")
+            if len(updates) > 10:
+                print(f"    ... and {len(updates) - 10} more")
+            return len(updates)
+
+        if updates:
+            with tconn:
+                tconn.executemany(
+                    "UPDATE translations "
+                    "SET en_text = ?, status = 'ok', qa_notes = 'ui_passthrough', "
+                    "model = 'ui-passthrough', updated_at = ? "
+                    "WHERE id = ?",
+                    updates,
+                )
+            print(f"    Updated {len(updates)} UI notification lines to NISA en_raw.")
+        else:
+            print("    All UI notifications already match NISA en_raw.")
+        return len(updates)
+    finally:
+        dconn.close()
+        tconn.close()
 
 
 def patch_active_voice_tbl(
@@ -48,10 +580,7 @@ def patch_active_voice_tbl(
     conn = sqlite3.connect(tl_db)
     av_map: dict[tuple[int, int, int], str] = {}
     try:
-        tables = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "active_voice_translations" in tables:
             for gid, seq, vid, en_text in conn.execute(
                 """
@@ -60,16 +589,13 @@ def patch_active_voice_tbl(
                 WHERE en_text IS NOT NULL AND TRIM(en_text) != ''
                 """
             ):
-                av_map[(int(gid), int(seq), int(vid))] = inject_ing.normalize_for_ed9(
-                    str(en_text)
-                )
+                av_map[(int(gid), int(seq), int(vid))] = normalize_for_ed9(str(en_text))
     finally:
         conn.close()
 
     if not av_map:
         print("Active voice: 0 translated rows in DB (skipping t_active_voice.tbl)")
         return 0
-
     if not en_tbl_json.exists():
         print(f"[WARN] Missing {en_tbl_json}; skipping active voice patch.")
         return 0
@@ -93,10 +619,7 @@ def patch_active_voice_tbl(
         print(f"[WARN] Missing {json2tbl}; wrote patched JSON to {tmp_json} only.")
         return 0
 
-    subprocess.run(
-        [sys.executable, str(json2tbl), str(tmp_json)],
-        check=True,
-    )
+    subprocess.run([sys.executable, str(json2tbl), str(tmp_json)], check=True)
     generated_tbl = tmp_json.with_suffix(".tbl")
     if generated_tbl.exists() and generated_tbl != out_tbl_path:
         shutil.move(str(generated_tbl), str(out_tbl_path))
@@ -106,78 +629,63 @@ def patch_active_voice_tbl(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Incrementally inject, compile, pack, and install Trails through Daybreak mod."
+    ap = argparse.ArgumentParser(
+        description="Apply overrides, inject .ing, compile .dat, pack .p3a, and optionally install/copy."
     )
-    parser.add_argument(
-        "--tl-db",
-        default=Path("db/translations.db"),
-        type=Path,
-        help="Path to translations SQLite DB (default: db/translations.db)",
+    ap.add_argument("--db", default=Path("db/daybreak.db"), type=Path, help="Path to daybreak.db")
+    ap.add_argument("--tl", default=Path("db/translations.db"), type=Path, help="Path to translations.db")
+    ap.add_argument("--pull", action="store_true", help="Pull translations.db from Drive first")
+    ap.add_argument("--push", action="store_true", help="Push updated translations.db to Drive")
+    ap.add_argument("--skip-overrides", action="store_true", help="Skip applying overrides/*.json")
+    ap.add_argument("--sync-ui-notifs", action="store_true", help="Backfill verbatim NISA en_raw for UI popups")
+    ap.add_argument("--include-active-voice", action="store_true", help="Bundle table_en/t_active_voice.tbl")
+    ap.add_argument("--force-recompile", action="store_true", help="Ignore hash cache and recompile all .dat")
+    ap.add_argument(
+        "--debug-ids",
+        nargs="?",
+        const="end",
+        default=None,
+        choices=("end", "start", "ruby"),
+        help="Embed [#ID] tags in dialogue boxes for QA (end|start|ruby; default: end)",
     )
-    parser.add_argument(
-        "--overrides",
-        default=Path("db/overrides.json"),
-        type=Path,
-        help="Optional manual overrides JSON (default: db/overrides.json if present)",
-    )
-    parser.add_argument(
-        "--db",
-        default=Path("db/daybreak.db"),
-        type=Path,
-        help="Path to corpus SQLite DB (default: db/daybreak.db)",
-    )
-    parser.add_argument(
-        "--en-dir",
-        default=Path("decompiled/en_script.ing"),
-        type=Path,
-        help="Decompiled English .ing root (default: decompiled/en_script.ing)",
-    )
-    parser.add_argument(
-        "--build-dir",
-        default=Path("build/kuro_mod"),
-        type=Path,
-        help="Incremental build workspace (default: build/kuro_mod)",
-    )
-    parser.add_argument(
-        "--p3a-name",
-        default="99_kuro_retranslation.p3a",
-        help="Output .p3a archive filename (bare name, no slashes)",
-    )
-    parser.add_argument(
-        "--wrap-width",
-        default=64,
-        type=int,
-        help="Soft-wrap width in visible chars (default: 64; 0 to disable)",
-    )
-    parser.add_argument(
-        "--include-active-voice",
-        action="store_true",
-        help="Also patch and bundle table_en/t_active_voice.tbl via KuroTools/json2tbl.py",
-    )
-    parser.add_argument(
-        "--force-recompile",
-        action="store_true",
-        help="Ignore .ing hash cache and recompile all modified scripts",
-    )
-    parser.add_argument(
-        "--install",
-        action="store_true",
-        help="Copy packed .p3a directly into Steam's Daybreak mods/ directory",
-    )
-    parser.add_argument(
-        "--steam-dir",
-        default=DEFAULT_STEAM_DIR,
-        type=Path,
-        help="Path to Trails through Daybreak Steam install directory",
-    )
-    args = parser.parse_args()
+    ap.add_argument("--install", action="store_true", help="Copy packed .p3a into Steam mods/")
+    ap.add_argument("--copy-to", default=None, type=Path, help="Copy packed .p3a to a custom directory")
+    ap.add_argument("--show-warnings", action="store_true", help="Print all tag/line-wrap injection warnings")
+    ap.add_argument("--dry-run", action="store_true", help="Preview overrides/UI sync without writing DB or building")
+    args = ap.parse_args()
 
-    if "/" in args.p3a_name:
-        raise SystemExit("--p3a-name must be a bare filename (p3a_archive.py mangles slashes)")
+    if args.pull and not args.dry_run:
+        run_step(
+            ["rclone", "copyto", f"{REMOTE}/translations.db", str(args.tl)],
+            "Pull translations.db from Google Drive",
+        )
 
-    if not args.tl_db.exists():
-        raise SystemExit(f"Missing {args.tl_db}. Pull it first with: rclone copy gdrive:kuro-tl/translations.db db/")
+    if not args.tl.exists():
+        raise SystemExit(f"Missing {args.tl}. Pull it first with --pull or rclone.")
+
+    if not args.skip_overrides and OVERRIDES_DIR.exists() and any(OVERRIDES_DIR.glob("*.json")):
+        ov_cmd = [
+            sys.executable, "src/apply_overrides.py",
+            "--dir", str(OVERRIDES_DIR),
+            "--tl", str(args.tl),
+            "--db", str(args.db),
+        ]
+        if args.dry_run:
+            ov_cmd.append("--dry-run")
+        run_step(ov_cmd, f"Apply overrides from {OVERRIDES_DIR}/")
+
+    if args.sync_ui_notifs:
+        sync_ui_notifications(args.db, args.tl, dry_run=args.dry_run)
+
+    if args.dry_run:
+        print("\n[dry-run] Stopping before .ing compilation and .p3a packing.")
+        return
+
+    if args.push:
+        run_step(
+            ["rclone", "copyto", str(args.tl), f"{REMOTE}/translations.db"],
+            "Push updated translations.db to Google Drive",
+        )
 
     ingert_bin = Path("tools/Ingert/target/release/ingert")
     p3a_script = Path("tools/kuro_dlc_tool/p3a_archive.py")
@@ -186,17 +694,16 @@ def main() -> None:
     if not p3a_script.exists():
         raise SystemExit(f"Missing p3a_archive.py at {p3a_script}")
 
-    overrides = args.overrides if args.overrides and args.overrides.exists() else None
-    translations = inject_ing.load_translations(args.tl_db, overrides)
+    translations = load_translations(args.tl)
     if not translations:
-        raise SystemExit(f"No translations found in {args.tl_db}")
+        raise SystemExit(f"No translations found in {args.tl}")
 
-    grouped = inject_ing.fetch_db_rows(args.db, sorted(translations.keys()))
-    print(f"Loaded {len(translations):,} translated lines across {len(grouped)} .ing file(s)")
+    grouped = fetch_db_rows(args.db, sorted(translations.keys()))
+    print(f"\n==> Inject & compile ({len(translations):,} lines across {len(grouped)} .ing files)")
 
-    ing_out_root = args.build_dir / "ing"
-    mod_root = args.build_dir / "mod_root"
-    hash_cache_path = args.build_dir / ".ing_hashes.json"
+    ing_out_root = BUILD_DIR / "ing"
+    mod_root = BUILD_DIR / "mod_root"
+    hash_cache_path = BUILD_DIR / ".ing_hashes.json"
     hash_cache: dict[str, str] = (
         json.loads(hash_cache_path.read_text(encoding="utf-8"))
         if hash_cache_path.exists() and not args.force_recompile
@@ -206,23 +713,25 @@ def main() -> None:
     compiled_cnt = 0
     cached_cnt = 0
     total_injected = 0
-    total_warnings = 0
+    all_warnings: list[tuple[int, str]] = []
 
     for (category, file_name), target_rows in sorted(grouped.items()):
-        src_path = args.en_dir / category / file_name
+        src_path = EN_DIR / category / file_name
         if not src_path.exists():
             print(f"[WARN] Missing source .ing: {src_path}")
             continue
 
-        new_content, stats = inject_ing.inject_file(
+        new_content, stats = inject_file(
             src_path=src_path,
             target_rows=target_rows,
             translations=translations,
-            wrap_width=args.wrap_width,
+            wrap_width=WRAP_WIDTH,
             do_restore_tags=True,
+            debug_ids=args.debug_ids is not None,
+            debug_id_pos=args.debug_ids or "end",
         )
         total_injected += stats["injected"]
-        total_warnings += len(stats["warnings"])
+        all_warnings.extend(stats["warnings"])
 
         rel_key = f"{category}/{file_name}"
         content_hash = sha256_text(new_content)
@@ -248,19 +757,21 @@ def main() -> None:
     print(
         f"\nInjected {total_injected:,} lines | "
         f"Compiled {compiled_cnt} .dat file(s), reused {cached_cnt} cached | "
-        f"Warnings: {total_warnings}"
+        f"Warnings: {len(all_warnings)}"
     )
+    if args.show_warnings and all_warnings:
+        for lid, msg in all_warnings:
+            print(f"  #{lid}: {msg}")
 
     if args.include_active_voice:
         patch_active_voice_tbl(
-            tl_db=args.tl_db,
+            tl_db=args.tl,
             en_tbl_json=Path("decompiled/en_tbl/t_active_voice.json"),
             out_tbl_path=mod_root / "table_en" / "t_active_voice.tbl",
             kuro_tools_dir=Path("tools/KuroTools"),
         )
 
-    # Pack .p3a archive (p3a_archive.py writes into tools/kuro_dlc_tool/)
-    print(f"\nPacking {args.p3a_name}...")
+    print(f"\n==> Pack {P3A_NAME}")
     subprocess.run(
         [
             sys.executable,
@@ -269,23 +780,29 @@ def main() -> None:
             "-c",
             "lz4",
             "-a",
-            args.p3a_name,
+            P3A_NAME,
             str(mod_root.resolve()),
         ],
         check=True,
     )
-    produced_p3a = Path("tools/kuro_dlc_tool") / args.p3a_name
-    final_p3a = args.build_dir / args.p3a_name
+    produced_p3a = Path("tools/kuro_dlc_tool") / P3A_NAME
+    final_p3a = BUILD_DIR / P3A_NAME
     shutil.move(str(produced_p3a), str(final_p3a))
     size_mb = final_p3a.stat().st_size / (1024 * 1024)
     print(f"Packed: {final_p3a} ({size_mb:.2f} MiB)")
 
     if args.install:
-        mods_dir = args.steam_dir / "mods"
+        mods_dir = DEFAULT_STEAM_DIR / "mods"
         mods_dir.mkdir(parents=True, exist_ok=True)
-        dst_mod = mods_dir / args.p3a_name
+        dst_mod = mods_dir / P3A_NAME
         shutil.copy2(final_p3a, dst_mod)
         print(f"Installed to Steam mods/: {dst_mod}")
+
+    if args.copy_to is not None:
+        args.copy_to.mkdir(parents=True, exist_ok=True)
+        dst = args.copy_to / P3A_NAME
+        shutil.copy2(final_p3a, dst)
+        print(f"Copied to: {dst}")
 
 
 if __name__ == "__main__":

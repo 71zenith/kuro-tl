@@ -34,3 +34,10 @@ db/*.db-shm
 # Generated translation artifacts (contain game text)
 pilot/
 glossary/
+
+# Local databases, backups, and ephemeral audits
+db/
+*.bak
+audit_*.json
+inspect*.html
+overrides/
