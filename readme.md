@@ -11,9 +11,9 @@ Dialogue extraction, corpus indexing, Japanese-to-English retranslation, human Q
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/)
 - Rust (`rustc` and `cargo`) for building `Ingert`
-- Git, `jq`, and SQLite
+- Git and SQLite
 - A legal PC (Steam) copy of *Trails through Daybreak*
-- *(Optional)* `pykakasi` for offline Hepburn Romaji in the HTML reviewer (`uv add pykakasi`), and `rclone` for Google Drive syncing
+- *(Optional)* `rclone` for Google Drive syncing (`pykakasi` for offline Hepburn Romaji is already included in `pyproject.toml`)
 
 ## Quick Start
 
@@ -33,7 +33,7 @@ Dialogue extraction, corpus indexing, Japanese-to-English retranslation, human Q
    ```
    See [Corpus Indexing \& Mod Building](docs/ed9_corpus_and_roundtrip.md).
 
-4. **Run translation**: Upload `db/daybreak.db`, `glossary/base_glossary.json`, and `cast_sheet.json` to Google Drive and run `notebooks/full_game_gemma3_vllm.ipynb` on Colab. See [Translation Pipeline](docs/translation_pipeline.md).
+4. **Run translation**: Upload `db/daybreak.db`, `glossary/base_glossary.json`, and `glossary/cast_sheet.json` to Google Drive and run `notebooks/full_game_gemma3_vllm.ipynb` on Colab. See [Translation Pipeline](docs/translation_pipeline.md).
 
 5. **Check progress, audit, and review**:
    ```bash
@@ -51,9 +51,15 @@ Dialogue extraction, corpus indexing, Japanese-to-English retranslation, human Q
    ```
    See [QA \& Overrides](docs/qa_and_overrides.md).
 
-6. **Build and install the mod** (with portrait-aware soft-wrapping and Active Voices):
+6. **Build, verify, and install the mod** (with portrait-aware soft-wrapping and Active Voices):
    ```bash
    uv run python src/build_mod.py --include-active-voice --install
+   uv run python src/verify_mod.py
+   ```
+
+7. **Generate visual analytics dashboards** (optional — 4 dark-theme 4-panel PNGs + corpus summary):
+   ```bash
+   uv run python src/plot_dashboard.py --out-dir charts
    ```
 
 ## Documentation
@@ -66,4 +72,4 @@ Dialogue extraction, corpus indexing, Japanese-to-English retranslation, human Q
 
 ---
 
-*This repository contains tooling, documentation, and override patches only. No copyrighted game archives, scripts, audio, or text databases are distributed here.*
+*This repository contains tooling, documentation, and speaker/terminology reference metadata (`glossary/cast_sheet.json`) only. No copyrighted game archives, scripts, audio, or text databases are distributed here.*

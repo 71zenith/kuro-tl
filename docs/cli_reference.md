@@ -9,8 +9,8 @@ All scripts share consistent flag names and defaults so commands are predictable
 | Flag | Default | Used By |
 | :--- | :--- | :--- |
 | `--db` | `db/daybreak.db` | All scripts |
-| `--tl` | `db/translations.db` | `apply_overrides.py`, `audit_chapters.py`, `build_mod.py`, `inspect_tl.py` |
-| `--overrides` / `--dir` | `overrides` | `apply_overrides.py`, `build_mod.py`, `inspect_tl.py` |
+| `--tl` | `db/translations.db` | `apply_overrides.py`, `audit_chapters.py`, `build_mod.py`, `inspect_tl.py`, `plot_dashboard.py`, `verify_mod.py` |
+| `--overrides` / `--dir` | `overrides` | `apply_overrides.py`, `build_mod.py`, `inspect_tl.py`, `plot_dashboard.py`, `verify_mod.py` |
 | `--glossary` | `glossary/base_glossary.json` | `build_cast_sheet.py`, `inspect_tl.py` |
 | `--jp-tbl` / `--en-tbl` | `decompiled/jp_tbl`, `decompiled/en_tbl` | `build_db.py`, `build_glossary.py`, `build_mod.py` |
 | `--out` | Script-specific output path | `build_db.py`, `build_glossary.py`, `build_cast_sheet.py`, `audit_chapters.py`, `inspect_tl.py` |
@@ -41,9 +41,9 @@ Extracts a deduplicated JP→EN terminology glossary from `daybreak.db` and `.tb
 
 ### `src/build_cast_sheet.py`
 Profiles the top speakers in `daybreak.db` (pronouns, speech register, catchphrases, sample lines) and writes global style rules (`Holo Core`, honorifics, etc.).
-- `--db` (`db/daybreak.db`), `--glossary` (`glossary/base_glossary.json`), `--out` (`cast_sheet.json`), `--samples-out` (`build/cast_samples.json`).
+- `--db` (`db/daybreak.db`), `--glossary` (`glossary/base_glossary.json`), `--out` (`glossary/cast_sheet.json`), `--samples-out` (`glossary/cast_samples.json`).
 - `--top` (`90`): Max speakers to profile.
-- `--min-lines` (`30`): Minimum dialogue lines required to include a speaker.
+- `--min-lines` (`25`): Minimum dialogue lines required to include a speaker.
 
 ### `src/audit_chapters.py`
 Prints chapter/Active Voice progress or runs deterministic QA + forensic checks and exports actionable issues with ±2 lines of scene context.
@@ -56,7 +56,7 @@ Prints chapter/Active Voice progress or runs deterministic QA + forensic checks 
 
 ### `src/apply_overrides.py`
 Validates and applies manual/audited override JSONs to `translations.db` (auto-detecting both integer script IDs and `"group_id:seq_idx:voice_id"` Active Voice keys).
-- `--overrides <file>` (repeatable) or `--dir <folder>` (applies all `*.json` in sorted order).
+- Positional `files...` (one or more override JSON files) or `--overrides` / `--dir <file|folder>` (applies all `*.json` in sorted order).
 - `--db`, `--tl`, `--dry-run`, `--no-backup`, `--force` (bypass tag-parity checks).
 
 ### `src/inspect_tl.py`
@@ -66,10 +66,18 @@ Generates a self-contained 4-column HTML human-verification workbench with offli
 - Display/wrap targets: `--wrap-width` (`52`), `--portrait-wrap-width` (`46`).
 
 ### `src/build_mod.py`
-Applies overrides, optionally syncs NISA UI popups, injects translated `.ing` scripts with portrait-aware soft-wrapping, incrementally compiles `.dat` via `Ingert`, optionally compiles `t_active_voice.tbl`, packs `.p3a`, and installs/copies the mod.
+Applies overrides, injects translated `.ing` scripts with portrait-aware soft-wrapping, incrementally compiles `.dat` via `Ingert`, optionally compiles `t_active_voice.tbl`, packs `.p3a`, and installs/copies the mod.
 - Paths: `--db`, `--tl`, `--overrides` (`overrides`), `--en-dir`, `--en-tbl`, `--build-dir` (`build/kuro_mod`), `--p3a-name` (`99_kuro_retranslation.p3a`), `--steam-dir`, `--copy-to`.
 - Wrapping & tags: `--wrap-width` (`52`), `--portrait-wrap-width` (`46`), `--no-restore-tags`, `--debug-ids [end|start|ruby]`.
-- Sync & build controls: `--pull`, `--push`, `--remote`, `--skip-overrides`, `--sync-ui-notifs`, `--include-active-voice`, `--force-recompile`, `--install`, `--show-warnings`, `--dry-run`.
+- Sync & build controls: `--pull`, `--push`, `--remote`, `--skip-overrides`, `--include-active-voice`, `--force-recompile`, `--install`, `--show-warnings`, `--dry-run`.
+
+### `src/plot_dashboard.py`
+Generates 4 high-resolution 4-panel dark-theme PNG analytics dashboards (progress & corpus KPIs, QA & override forensics, character analytics, and length/tag fidelity) plus a terminal summary.
+- `--db` (`db/daybreak.db`), `--tl` (`db/translations.db`), `--overrides` (`overrides`), `--run-log` (`run_log.txt`, optional Colab log for GPU/CU metrics), `--out-dir` (`charts`).
+
+### `src/verify_mod.py`
+Runs an end-to-end release verification check across `daybreak.db`, `translations.db`, `overrides/*.json`, compiled `.dat`/`.tbl` build artifacts, and Steam `.p3a` SHA-256 parity.
+- `--db` (`db/daybreak.db`), `--tl` (`db/translations.db`), `--overrides` (`overrides`), `--build-dir` (`build/kuro_mod`), `--p3a-name` (`99_kuro_retranslation.p3a`), `--steam-dir` (`KURO_STEAM_DIR` or default Steam path), `--skip-steam`.
 
 ---
 

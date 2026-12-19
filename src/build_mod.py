@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Incremental mod builder & deployer for Trails through Daybreak (Kuro no Kiseki).
 
-Optionally pulls translations.db via rclone, applies overrides/*.json, backfills
-verbatim NISA en_raw for pure UI notifications, pushes translations.db back,
-injects translated .ing scripts (with hash-cached Ingert recompilation and
+Optionally pulls translations.db via rclone, applies overrides/*.json, pushes
+translations.db back, injects translated .ing scripts (with hash-cached Ingert recompilation and
 portrait-aware soft-wrapping), bundles t_active_voice.tbl, packs a .p3a mod
 archive, and optionally installs or copies it.
 
 Usage:
     python src/build_mod.py --install
-    python src/build_mod.py --sync-ui-notifs --include-active-voice --install --push
+    python src/build_mod.py --include-active-voice --install --push
     python src/build_mod.py --wrap-width 52 --portrait-wrap-width 46 --install
     python src/build_mod.py --debug-ids ruby --install
     python src/build_mod.py --copy-to ./dist
@@ -18,7 +17,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import datetime
 import hashlib
 import json
 import os
@@ -67,13 +65,6 @@ AUDIT_TAG_RE = re.compile(
 INTERP_TOKEN_RE = re.compile(r"(\{item:\d+\}|\{[^{}]+\})")
 # Detect stray Japanese characters
 JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
-# Pure UI/system popups skipped by --debug-ids so item/mira banners stay clean
-UI_NOTIF_RE = re.compile(
-    r"(?:クエスト【|メイン４ｓｐｇ【|\{global_work\(|\{item:|"
-    r"ミラの振り込みを確認した|ミラが振り込まれた|ＳＰが.*上がった|"
-    r"が使えるようになりました|を修得しました|を受け取った|手に入れた|"
-    r"同行するようになった|メインストーリーが進むので注意してください)"
-)
 
 
 def split_top_level_args(arg_str: str) -> list[str]:
@@ -152,7 +143,7 @@ def restore_leading_tags(
     Deterministically restore leading box/scale tags (<KR>, <KL>, <K>, <k>, <S#>, <s#>)
     present at the start of the source line if dropped.
     """
-    src = en_raw or jp_raw or ""
+    src = jp_raw or en_raw or ""
     m = LEADING_TAG_RE.match(src)
     if not m:
         return translated, None
@@ -172,11 +163,43 @@ def visible_len(s: str) -> int:
     return len(TAG_RE.sub("", s))
 
 
+KEEP_BREAK_NEXT_RE = re.compile(
+    r"^(?:\u3000|<(?:[wW]\d+|C\d+|/C|I\d+|S\d+)>|[—–\-•・]|\[)"
+)
+KEEP_BREAK_PREV_END_RE = re.compile(r"<[wW]\d+>$")
+
+
+def reflow_hard_newlines(page_text: str) -> str:
+    """
+    Unwrap explicit mid-sentence \n breaks inherited from Japanese 18-char line
+    wrapping so soft_wrap_page produces balanced NISA-style English lines, while
+    preserving intentional structural breaks (waits, dashes, bullets, indents).
+    """
+    if "\n" not in page_text:
+        return page_text
+    raw_lines = page_text.split("\n")
+    merged: list[str] = [raw_lines[0]]
+    for nxt in raw_lines[1:]:
+        prev = merged[-1]
+        if (
+            not prev.strip()
+            or not nxt.strip()
+            or KEEP_BREAK_PREV_END_RE.search(prev.rstrip())
+            or KEEP_BREAK_NEXT_RE.match(nxt)
+            or (nxt.startswith(('"', "'", "(")) and prev.rstrip().endswith((".", "!", "?", "—", '"')))
+        ):
+            merged.append(nxt)
+        else:
+            merged[-1] = prev.rstrip() + " " + nxt.lstrip()
+    return "\n".join(merged)
+
+
 def soft_wrap_page(page_text: str, max_width: int) -> str:
     """
-    Soft-wrap lines exceeding max_width visible characters without splitting
-    ED9 <...> tags or {item:...} placeholders. Preserves existing short lines.
+    Reflow mid-sentence \n breaks and soft-wrap lines exceeding max_width visible
+    characters without splitting ED9 <...> tags or {item:...} placeholders.
     """
+    page_text = reflow_hard_newlines(page_text)
     if max_width <= 0:
         return page_text
     out_lines: list[str] = []
@@ -393,12 +416,7 @@ def apply_debug_id(
     color: str = "C4",
     scale: str = "S3",
 ) -> str:
-    """Attach a compact ED9-native debug line ID while skipping pure UI popups."""
-    sp = (row.get("speaker_en") or "").strip()
-    if sp in {"", "Narration", "System"} and UI_NOTIF_RE.search(
-        row.get("jp_raw") or ""
-    ):
-        return text
+    """Attach a compact ED9-native debug line ID."""
     if "{item:" in text or "{global_work(" in text:
         return text
 
@@ -565,63 +583,6 @@ def run_step(cmd: list[str], label: str) -> None:
         raise SystemExit(f"[ERROR] Step failed ({res.returncode}): {label}")
 
 
-def sync_ui_notifications(daybreak_db: Path, tl_db: Path, dry_run: bool = False) -> int:
-    """Replace already-translated pure UI/system popups in translations.db with NISA en_raw."""
-    if not daybreak_db.exists():
-        raise SystemExit(f"Missing corpus DB: {daybreak_db}")
-    if not tl_db.exists():
-        raise SystemExit(f"Missing translations DB: {tl_db}")
-
-    dconn = sqlite3.connect(daybreak_db)
-    tconn = sqlite3.connect(tl_db)
-    try:
-        existing = {
-            row[0]: row[1]
-            for row in tconn.execute("SELECT id, en_text FROM translations")
-        }
-        updates: list[tuple[str, str, int]] = []
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-        for row_id, sp, jp_raw, en_raw in dconn.execute(
-            "SELECT id, speaker_en, jp_raw, en_raw FROM dialogues"
-        ):
-            if row_id not in existing:
-                continue
-            if (sp or "").strip() not in {"", "Narration", "System"}:
-                continue
-            en_raw = (en_raw or "").strip()
-            if not en_raw or not UI_NOTIF_RE.search(jp_raw or ""):
-                continue
-            if (existing[row_id] or "").strip() != en_raw:
-                updates.append((en_raw, now, row_id))
-
-        print(
-            f"\n==> Sync UI notifications from NISA en_raw ({len(updates)} lines to update)"
-        )
-        if dry_run:
-            for en_raw, _, row_id in updates[:10]:
-                print(f"    [dry-run] #{row_id} -> {en_raw!r}")
-            if len(updates) > 10:
-                print(f"    ... and {len(updates) - 10} more")
-            return len(updates)
-
-        if updates:
-            with tconn:
-                tconn.executemany(
-                    "UPDATE translations "
-                    "SET en_text = ?, status = 'ok', qa_notes = 'ui_passthrough', "
-                    "model = 'ui-passthrough', updated_at = ? "
-                    "WHERE id = ?",
-                    updates,
-                )
-            print(f"    Updated {len(updates)} UI notification lines to NISA en_raw.")
-        else:
-            print("    All UI notifications already match NISA en_raw.")
-        return len(updates)
-    finally:
-        dconn.close()
-        tconn.close()
-
 
 def patch_active_voice_tbl(
     tl_db: Path,
@@ -773,11 +734,6 @@ def main() -> None:
         "--skip-overrides", action="store_true", help="Skip applying overrides"
     )
     ap.add_argument(
-        "--sync-ui-notifs",
-        action="store_true",
-        help="Backfill verbatim NISA en_raw for UI popups",
-    )
-    ap.add_argument(
         "--include-active-voice",
         action="store_true",
         help="Bundle table_en/t_active_voice.tbl",
@@ -818,7 +774,7 @@ def main() -> None:
     ap.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview overrides/UI sync without writing DB or building",
+        help="Preview overrides without writing DB or building",
     )
     args = ap.parse_args()
 
@@ -853,9 +809,6 @@ def main() -> None:
             if args.dry_run:
                 ov_cmd.append("--dry-run")
             run_step(ov_cmd, f"Apply overrides from {args.overrides}")
-
-    if args.sync_ui_notifs:
-        sync_ui_notifications(args.db, args.tl, dry_run=args.dry_run)
 
     if args.dry_run:
         print("\n[dry-run] Stopping before .ing compilation and .p3a packing.")

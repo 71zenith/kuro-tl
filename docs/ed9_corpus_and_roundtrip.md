@@ -49,7 +49,7 @@ This creates:
 - `db/daybreak.db` — Aligned JP/EN corpus (`characters`, `active_voices`, `dialogues`, `dialogue_fts`, `voice_meta`).
 - `db/daybreak_overview.png` — Corpus summary chart (pass `--no-plot` to skip generating the PNG).
 - `glossary/base_glossary.json` — Terminology table extracted from `t_name`, `t_place`, `t_item`, `t_skill`, `t_hollowcore` (`holo_core`), and `t_status`.
-- `cast_sheet.json` — Top speaker profiles, pronouns, speech styles, and global style rules.
+- `glossary/cast_sheet.json` — Top speaker profiles, pronouns, speech styles, and global style rules.
 
 Quick database inspection with `sqlite3` or Datasette:
 
@@ -60,14 +60,14 @@ uv run datasette db/daybreak.db
 
 ## 3. Build and Install the `.p3a` Mod
 
-`src/build_mod.py` runs the full incremental build pipeline: optional `rclone` pull, replaying `overrides/*.json` via `src/apply_overrides.py`, optional NISA UI-popup passthrough (`--sync-ui-notifs`), ED9 text injection with portrait-aware soft-wrapping, hash-cached `ingert` recompilation (unchanged `.ing` files are skipped), optional `t_active_voice.tbl` compilation, `.p3a` packing, and installation into Steam's `mods/` directory.
+`src/build_mod.py` runs the full incremental build pipeline: optional `rclone` pull, replaying `overrides/*.json` via `src/apply_overrides.py`, ED9 text injection with portrait-aware soft-wrapping, hash-cached `ingert` recompilation (unchanged `.ing` files are skipped), optional `t_active_voice.tbl` compilation, `.p3a` packing, and installation into Steam's `mods/` directory.
 
 ```bash
 # Standard build + install to Steam mods/
 uv run python src/build_mod.py --install
 
-# Full release build: sync UI popups, bundle Active Voices, install, and push DB
-uv run python src/build_mod.py --sync-ui-notifs --include-active-voice --install --push
+# Full release build: bundle Active Voices, install, and push DB
+uv run python src/build_mod.py --include-active-voice --install --push
 
 # Tune line-wrapping for standard vs. side-portrait (<KL>/<KR>/<K>/<k>) boxes
 uv run python src/build_mod.py --wrap-width 52 --portrait-wrap-width 46 --include-active-voice --install

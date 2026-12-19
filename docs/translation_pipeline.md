@@ -14,8 +14,8 @@ Before starting a Colab run, make sure your Google Drive folder (`gdrive:kuro-tl
 
 ```bash
 rclone copyto db/daybreak.db gdrive:kuro-tl/daybreak.db
-rclone copyto glossary/base_glossary.json gdrive:kuro-tl/base_glossary.json
-rclone copyto cast_sheet.json gdrive:kuro-tl/cast_sheet.json
+rclone copyto glossary/base_glossary.json gdrive:kuro-tl/glossary/base_glossary.json
+rclone copyto glossary/cast_sheet.json gdrive:kuro-tl/glossary/cast_sheet.json
 ```
 
 `translations.db` is created automatically on the first run and resumed on subsequent sessions.
@@ -26,7 +26,7 @@ rclone copyto cast_sheet.json gdrive:kuro-tl/cast_sheet.json
 
 Open `notebooks/full_game_gemma3_vllm.ipynb` in Colab (L4 GPU runtime):
 
-1. **Mount Drive & Configure Scope**: Set `SCOPE` (e.g., specific chapters, `active_voices`, or full game), `ACTIVE_POOL_SIZE` (default `8`), and leave `FORCE_REDO_SCENES = []` unless deliberately retranslating specific scenes.
+1. **Mount Drive & Configure Scope**: Set `RUN_SCOPE` (e.g., `"full"`, `"chapter:04"`, `"story_ch4_plus"`, `"scene:EV_04_02_00"`, or `"active_voice"`), `ACTIVE_POOL_SIZE` (default `8`), and leave `FORCE_REDO_SCENES = []` unless deliberately retranslating specific scenes.
 2. **Load Model**: Initializes `RedHatAI/gemma-3-27b-it-quantized.w4a16` in vLLM with prefix caching.
 3. **Engine & Prompting**: Dynamically injects only the `base_glossary.json` and `cast_sheet.json` terms appearing in each scene, enforces strict terminology (`Holo Core`, `Langport`, etc.) and Falcom control-tag parity, and cleans malformed `</C\d+>` tags or leaked `[ruby]` brackets.
 4. **Checkpointed Loop**: Translates scenes in priority order, commits completed scenes to `translations.db`, and syncs back to Drive.
@@ -53,7 +53,7 @@ Internal chapter buckets map as:
 
 > **Important for partial-chapter playthroughs**: In *Trails through Daybreak*, Edith district filenames (`c0000.ing` = Old Town / Montmart Bistro, `c0200.ing` = Riverside, `c0400.ing` = Station Street, `c0600.ing` = Tyrell District, `c0800.ing` = Seiden District) are **map IDs, not chapter numbers**. Story events (`EV_04_*`) inside `c0000.ing` are classified under Chapter `04`, but regular NPC and party-member talks (`TK_*`) inside Montmart live in shared functions that branch on story flags across every chapter—so they fall into `00` (`c0000.ing`), `02` (`c0200.ing`), and `other`. If you start playing from a mid-game chapter (e.g. Chapter 4), translate `c0000.ing`, `c0200.ing`, and `other` as well so Montmart and Edith hub conversations are not left in NISA English.
 
-See [CLI Reference \& Architecture](cli_reference.md%23script-and-district-naming) for the full map breakdown.
+See [CLI Reference \& Architecture](cli_reference.md#script-and-district-naming) for the full map breakdown.
 
 ## Troubleshooting
 

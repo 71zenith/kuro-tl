@@ -33,7 +33,8 @@ db/*.db-shm
 
 # Generated translation artifacts (contain game text)
 pilot/
-glossary/
+glossary/*
+!glossary/cast_sheet.json
 
 # Local databases, backups, and ephemeral audits
 db/
@@ -41,3 +42,9 @@ db/
 audit_*.json
 inspect*.html
 overrides/
+
+# Generated dashboards, Colab run logs, and review zips
+charts/
+run_log.txt
+progress_status.md
+*.zip
